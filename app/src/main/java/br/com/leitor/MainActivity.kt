@@ -10,8 +10,10 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebResourceError
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -46,8 +48,12 @@ import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
 import org.json.JSONObject
 import java.io.File
+import java.io.OutputStream
 import java.net.URI
 import java.io.ByteArrayInputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.zip.ZipFile
 
@@ -68,16 +74,50 @@ private data class ReaderDocument(
 
 private data class BookChapter(val title: String, val anchor: String)
 
+class ReaderDiagnostics internal constructor(private val file: File) {
+    private val lock = Any()
+    private val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+
+    fun begin(bookTitle: String, details: String) {
+        synchronized(lock) {
+            file.parentFile?.mkdirs()
+            file.writeText("Entrelinhas reader diagnostics\nStarted: ${timestamp.format(Date())}\nBook: $bookTitle\n$details\n\n")
+        }
+    }
+
+    fun log(message: String) {
+        synchronized(lock) {
+            runCatching {
+                file.parentFile?.mkdirs()
+                file.appendText("${timestamp.format(Date())} $message\n")
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun fromWebView(message: String) = log("WEBVIEW $message")
+
+    fun writeTo(output: OutputStream) {
+        synchronized(lock) { file.inputStream().use { it.copyTo(output) } }
+    }
+
+    fun location(): String = file.absolutePath
+}
+
 class MainActivity : ComponentActivity() {
+    private val diagnostics by lazy { ReaderDiagnostics(File(filesDir, "reader-diagnostics.txt")) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { ReaderApp(::loadDocument) }
+        setContent { ReaderApp(::loadDocument, diagnostics) }
     }
 
     private fun loadDocument(uri: Uri, onResult: (ReaderDocument) -> Unit) {
         val title = displayName(uri)
         val mime = contentResolver.getType(uri).orEmpty()
         val ext = title.substringAfterLast('.', "").lowercase()
+        diagnostics.begin(title, "MIME: $mime\nExtension: $ext\n")
+        diagnostics.log("OPEN uriScheme=${uri.scheme} mime=$mime ext=$ext")
         when {
             mime == "application/pdf" || ext == "pdf" -> openPdf(uri, title, onResult)
             mime == "text/plain" || ext == "txt" -> runCatching {
@@ -165,7 +205,7 @@ class MainActivity : ComponentActivity() {
                         val chapterId = chapterIdByPath[targetPath] ?: return@mapNotNull null
                         val anchor = target.fragment?.let { "$chapterId--$it" } ?: chapterId
                         link.text().trim().takeIf(String::isNotBlank)?.let { BookChapter(it, anchor) }
-                    }.orEmpty()
+                }.orEmpty()
                 }.orEmpty().ifEmpty {
                     spinePaths.mapIndexedNotNull { index, path ->
                         val doc = Jsoup.parse(File(root, path), "UTF-8", "", Parser.htmlParser())
@@ -173,6 +213,7 @@ class MainActivity : ComponentActivity() {
                             ?.let { BookChapter(it, "chapter-$index") }
                     }
                 }
+                diagnostics.log("EPUB package=$packagePath spineCount=${spinePaths.size} nav=$navPath chapterCount=${chapters.size} archiveBytes=${archive.length()}")
                 val sections = StringBuilder()
                 val stylesheets = linkedSetOf<String>()
                 val inlineStyles = mutableListOf<String>()
@@ -207,6 +248,7 @@ class MainActivity : ComponentActivity() {
                         if (node.normalName() == "img" && resolvedResource.startsWith("https://epub.local/epub/")) {
                             val localPath = Uri.decode(Uri.parse(resolvedResource).encodedPath.orEmpty().removePrefix("/epub/"))
                             val imageFile = File(root, localPath)
+                            diagnostics.log("EPUB_IMAGE chapter=$path ref=$reference resolved=$resolvedResource exists=${imageFile.isFile} bytes=${imageFile.length()}")
                             if ((!node.hasAttr("width") || !node.hasAttr("height")) && imageFile.isFile) {
                                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                                 BitmapFactory.decodeFile(imageFile.absolutePath, bounds)
@@ -249,7 +291,8 @@ class MainActivity : ComponentActivity() {
                     chapters = chapters,
                 )
             }
-        }.onSuccess(onResult).onFailure {
+        }.onSuccess(onResult).onFailure { error ->
+            diagnostics.log("EPUB_OPEN_ERROR ${error.stackTraceToString()}")
             onResult(ReaderDocument(title, error = "Não foi possível ler este EPUB. Verifique se o arquivo não está protegido ou corrompido."))
         }
     }
@@ -295,6 +338,18 @@ blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35
 </style></head><body><main id="reader">$content</main>
 <script>
 (() => {
+  const reportImage = (image, index, event) => {
+    const src = image.currentSrc || image.src || '';
+    window.ReaderDiagnostics?.fromWebView('IMAGE_' + event + ' index=' + index + ' src=' + src + ' complete=' + image.complete + ' natural=' + image.naturalWidth + 'x' + image.naturalHeight);
+  };
+  const images = Array.from(document.images);
+  images.forEach((image, index) => {
+    image.addEventListener('load', () => reportImage(image, index, 'LOAD'));
+    image.addEventListener('error', () => reportImage(image, index, 'ERROR'));
+    if (image.complete) reportImage(image, index, image.naturalWidth > 0 ? 'READY' : 'BROKEN');
+  });
+  window.ReaderDiagnostics?.fromWebView('DOCUMENT_READY imageCount=' + images.length + ' imagesWithSrc=' + images.filter(image => !!image.src).length);
+
   let speed = 0, previous = 0, frame = 0, fractionalScroll = 0;
   const tick = now => {
     if (speed <= 0) { frame = 0; previous = 0; return; }
@@ -329,9 +384,11 @@ private fun missingAsset() = WebResourceResponse(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit) {
+private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics: ReaderDiagnostics) {
+    val context = LocalContext.current
     val scroll = rememberScrollState()
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     var title by remember { mutableStateOf("O livro começa aqui") }
     var html by remember { mutableStateOf("") }
     var baseUrl by remember { mutableStateOf("file:///android_asset/") }
@@ -343,7 +400,21 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit) {
     var notice by remember { mutableStateOf<String?>(null) }
     var webView by remember { mutableStateOf<WebView?>(null) }
     var canNavigateBack by remember { mutableStateOf(false) }
+    var showAppMenu by remember { mutableStateOf(false) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val exportLogPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use(diagnostics::writeTo)
+                    ?: error("Não foi possível criar o arquivo de log")
+            }.onSuccess {
+                scope.launch { snackbarHostState.showSnackbar("Log exportado com sucesso.") }
+            }.onFailure { error ->
+                diagnostics.log("LOG_EXPORT_ERROR ${error.stackTraceToString()}")
+                scope.launch { snackbarHostState.showSnackbar("Não foi possível exportar o log.") }
+            }
+        }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) open(uri) { document ->
             title = document.title
@@ -403,7 +474,7 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit) {
             }
         },
       ) {
-        Scaffold(containerColor = Ink, bottomBar = {
+        Scaffold(containerColor = Ink, snackbarHost = { SnackbarHost(snackbarHostState) }, bottomBar = {
             Column(Modifier.fillMaxWidth().background(Color(0xFF22221D)).padding(horizontal = 22.dp, vertical = 14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { running = !running; if (speed == 0f) speed = 20f }) {
@@ -424,6 +495,21 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit) {
                     Column(Modifier.weight(1f)) {
                         Text("ENTRELINHAS", color = Yellow, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                         Text(title, color = Paper, fontSize = 13.sp, maxLines = 1)
+                    }
+                    Box {
+                        IconButton(onClick = { showAppMenu = true }) {
+                            Icon(Icons.Default.MoreVert, "Mais opções", tint = Paper)
+                        }
+                        DropdownMenu(expanded = showAppMenu, onDismissRequest = { showAppMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Exportar log de diagnóstico") },
+                                leadingIcon = { Icon(Icons.Default.FileDownload, null) },
+                                onClick = {
+                                    showAppMenu = false
+                                    exportLogPicker.launch("reader-diagnostics.txt")
+                                },
+                            )
+                        }
                     }
                     IconButton(enabled = chapters.isNotEmpty(), onClick = { scope.launch { drawerState.open() } }) {
                         Icon(Icons.Default.Menu, "Capítulos", tint = if (chapters.isNotEmpty()) Paper else Muted)
@@ -463,7 +549,6 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit) {
                         }
                     }
                 } else {
-                    val context = LocalContext.current
                     val readerClient = remember(assetRoot) {
                         object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -477,15 +562,24 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit) {
 
                             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                                 if (request.url.host != "epub.local") {
+                                    if (request.url.scheme == "http" || request.url.scheme == "https") {
+                                        diagnostics.log("BLOCKED_REMOTE_RESOURCE url=${request.url}")
+                                    }
                                     return if (request.url.scheme == "http" || request.url.scheme == "https") missingAsset()
                                     else super.shouldInterceptRequest(view, request)
                                 }
-                                val root = assetRoot ?: return missingAsset()
+                                val root = assetRoot ?: run {
+                                    diagnostics.log("ASSET_MISSING_ROOT url=${request.url}")
+                                    return missingAsset()
+                                }
                                 return runCatching {
                                     val relative = Uri.decode(request.url.encodedPath.orEmpty()).removePrefix("/epub/")
                                     val rootPath = root.canonicalPath + File.separator
                                     val file = File(root, relative).canonicalFile
-                                    if (!file.path.startsWith(rootPath) || !file.isFile) return@runCatching missingAsset()
+                                    if (!file.path.startsWith(rootPath) || !file.isFile) {
+                                        diagnostics.log("ASSET_NOT_FOUND url=${request.url} relative=$relative safe=${file.path.startsWith(rootPath)} exists=${file.isFile}")
+                                        return@runCatching missingAsset()
+                                    }
                                     val extension = file.extension.lowercase()
                                     val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
                                         ?: when (extension) {
@@ -495,8 +589,20 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit) {
                                             else -> "application/octet-stream"
                                         }
                                     val encoding = if (type.startsWith("text/") || type.contains("xml") || type.contains("javascript")) "UTF-8" else null
+                                    diagnostics.log("ASSET_OK url=${request.url} type=$type bytes=${file.length()}")
                                     WebResourceResponse(type, encoding, file.inputStream())
-                                }.getOrElse { missingAsset() }
+                                }.getOrElse { error ->
+                                    diagnostics.log("ASSET_ERROR url=${request.url} error=${error.stackTraceToString()}")
+                                    missingAsset()
+                                }
+                            }
+
+                            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                                diagnostics.log("WEBVIEW_ERROR mainFrame=${request.isForMainFrame} url=${request.url} code=${error.errorCode} description=${error.description}")
+                            }
+
+                            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                                diagnostics.log("WEBVIEW_HTTP_ERROR mainFrame=${request.isForMainFrame} url=${request.url} status=${response.statusCode} reason=${response.reasonPhrase}")
                             }
 
                             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -515,6 +621,7 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit) {
                                 settings.javaScriptEnabled = true
                                 settings.loadsImagesAutomatically = true
                                 webViewClient = readerClient
+                                addJavascriptInterface(diagnostics, "ReaderDiagnostics")
                                 webView = this
                             }
                         },
