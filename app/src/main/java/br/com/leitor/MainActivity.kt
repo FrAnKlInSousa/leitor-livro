@@ -642,6 +642,7 @@ blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35
   };
 
   let speed = 0, frame = 0, scrollStartTime = 0, scrollStartY = 0;
+  let manualScrollActive = false, manualGestureActive = false, manualScrollTimer = 0;
   const tick = now => {
     if (speed <= 0) { frame = 0; return; }
     const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
@@ -651,6 +652,42 @@ blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35
     }
     frame = requestAnimationFrame(tick);
   };
+  const pauseForManualScroll = () => {
+    if (speed <= 0) return;
+    manualScrollActive = true;
+    cancelAnimationFrame(frame);
+    frame = 0;
+    window.clearTimeout(manualScrollTimer);
+  };
+  const scheduleAutoScrollResume = () => {
+    if (!manualScrollActive || manualGestureActive || speed <= 0) return;
+    window.clearTimeout(manualScrollTimer);
+    manualScrollTimer = window.setTimeout(() => {
+      manualScrollActive = false;
+      scrollStartY = window.scrollY;
+      scrollStartTime = performance.now();
+      frame = requestAnimationFrame(tick);
+    }, 140);
+  };
+  const beginManualGesture = () => {
+    manualGestureActive = true;
+    pauseForManualScroll();
+  };
+  const endManualGesture = () => {
+    manualGestureActive = false;
+    scheduleAutoScrollResume();
+  };
+  document.addEventListener('touchstart', beginManualGesture, { passive: true });
+  document.addEventListener('touchend', endManualGesture, { passive: true });
+  document.addEventListener('touchcancel', endManualGesture, { passive: true });
+  document.addEventListener('pointerdown', beginManualGesture, { passive: true });
+  document.addEventListener('pointerup', endManualGesture, { passive: true });
+  document.addEventListener('pointercancel', endManualGesture, { passive: true });
+  document.addEventListener('wheel', event => {
+    pauseForManualScroll();
+    scheduleAutoScrollResume();
+  }, { passive: true });
+  window.addEventListener('scroll', scheduleAutoScrollResume, { passive: true });
   window.setReaderSpeed = value => {
     const now = performance.now();
     if (frame) {
@@ -658,8 +695,15 @@ blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35
       scrollStartTime = now;
     }
     speed = Math.max(0, Number(value) || 0);
-    if (speed === 0) { cancelAnimationFrame(frame); frame = 0; }
+    if (speed === 0) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      manualScrollActive = false;
+      manualGestureActive = false;
+      window.clearTimeout(manualScrollTimer);
+    }
     else if (!frame) {
+      manualScrollActive = false;
       scrollStartY = window.scrollY;
       scrollStartTime = now;
       frame = requestAnimationFrame(tick);
@@ -769,8 +813,17 @@ private fun ReaderApp(
             previousFrameNanos = now
             val wholePixels = fractionalPixels.toInt()
             if (wholePixels > 0 && pageSource != null) {
-                pageListState.scrollBy(wholePixels.toFloat())
-                fractionalPixels -= wholePixels
+                var applied = false
+                val scrollMutation = launch {
+                    runCatching { pageListState.scrollBy(wholePixels.toFloat()) }
+                        .onSuccess { applied = true }
+                }
+                scrollMutation.join()
+                if (applied) fractionalPixels -= wholePixels
+                else {
+                    fractionalPixels = 0f
+                    previousFrameNanos = System.nanoTime()
+                }
             }
             if (pageSource != null && !pageListState.canScrollForward) running = false
           }
