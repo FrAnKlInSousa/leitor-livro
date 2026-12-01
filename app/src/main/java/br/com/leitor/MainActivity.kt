@@ -28,6 +28,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -54,6 +55,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.collect
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
 import org.json.JSONObject
@@ -92,6 +94,7 @@ private data class BookChapter(val title: String, val anchor: String)
 private interface ReaderPageSource : Closeable {
     val pageCount: Int
     fun renderPage(index: Int, targetWidthPx: Int): Bitmap
+    fun aspectRatio(index: Int): Float? = null
 }
 
 private class PdfPageSource(private val tempDirectory: File, pdfFile: File) : ReaderPageSource {
@@ -103,6 +106,17 @@ private class PdfPageSource(private val tempDirectory: File, pdfFile: File) : Re
         throw error
     }
     override val pageCount: Int = renderer.pageCount
+    private val pageAspectRatios = FloatArray(pageCount)
+
+    @Synchronized
+    override fun aspectRatio(index: Int): Float {
+        if (pageAspectRatios[index] <= 0f) {
+            renderer.openPage(index).use { page ->
+                pageAspectRatios[index] = page.width.toFloat() / page.height.coerceAtLeast(1)
+            }
+        }
+        return pageAspectRatios[index]
+    }
 
     @Synchronized
     override fun renderPage(index: Int, targetWidthPx: Int): Bitmap {
@@ -740,6 +754,7 @@ private fun ReaderApp(
     var assetRoot by remember { mutableStateOf<File?>(null) }
     var chapters by remember { mutableStateOf<List<BookChapter>>(emptyList()) }
     var pageSource by remember { mutableStateOf<ReaderPageSource?>(null) }
+    var manualPageScrollActive by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(0f) }
     var minSpeed by remember { mutableFloatStateOf(settingsStore.minSpeed) }
     var maxSpeed by remember { mutableFloatStateOf(settingsStore.maxSpeed) }
@@ -809,6 +824,11 @@ private fun ReaderApp(
           while (running && speed > 0f && isActive && pageSource != null) {
             delay(16)
             val now = System.nanoTime()
+            if (manualPageScrollActive || pageListState.isScrollInProgress) {
+                fractionalPixels = 0f
+                previousFrameNanos = now
+                continue
+            }
             fractionalPixels += 34f * speed * ((now - previousFrameNanos) / 1_000_000_000f)
             previousFrameNanos = now
             val wholePixels = fractionalPixels.toInt()
@@ -827,6 +847,27 @@ private fun ReaderApp(
             }
             if (pageSource != null && !pageListState.canScrollForward) running = false
           }
+        }
+    }
+    LaunchedEffect(pageSource) {
+        manualPageScrollActive = false
+        var gestureId = 0
+        pageListState.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> {
+                    gestureId++
+                    manualPageScrollActive = true
+                }
+                is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                    val releasedGesture = gestureId
+                    launch {
+                        delay(80)
+                        while (isActive && pageListState.isScrollInProgress) delay(32)
+                        delay(80)
+                        if (gestureId == releasedGesture) manualPageScrollActive = false
+                    }
+                }
+            }
         }
     }
     LaunchedEffect(pageSource, currentProgressKey, resumeProgress) {
@@ -919,7 +960,7 @@ private fun ReaderApp(
                     value = speedSliderValue,
                     onValueChange = {
                         speed = if (it <= 0f) 0f else minSpeed + (it.roundToInt() - 1).coerceIn(0, speedIntervals) / 10f
-                        if (speed == 0f) running = false
+                        running = speed > 0f
                     },
                     valueRange = 0f..(speedIntervals + 1).toFloat(),
                     steps = speedIntervals,
@@ -1004,6 +1045,7 @@ private fun ReaderApp(
                     LazyColumn(state = pageListState, contentPadding = PaddingValues(bottom = 12.dp)) {
                         items(count = source.pageCount, key = { it }) { index ->
                             var pageFailed by remember(source, index) { mutableStateOf(false) }
+                            val pageAspectRatio = remember(source, index) { source.aspectRatio(index) }
                             val bitmap by produceState<Bitmap?>(null, source, index, targetPageWidthPx) {
                                 val result = runCatching {
                                     withContext(Dispatchers.IO) { source.renderPage(index, targetPageWidthPx) }
@@ -1015,7 +1057,10 @@ private fun ReaderApp(
                             if (bitmap != null) {
                                 Image(bitmap!!.asImageBitmap(), "Página ${index + 1}", Modifier.fillMaxWidth().padding(vertical = 5.dp), contentScale = ContentScale.FillWidth)
                             } else {
-                                Box(Modifier.fillMaxWidth().height(260.dp), contentAlignment = Alignment.Center) {
+                                val placeholder = if (pageAspectRatio != null && pageAspectRatio > 0f) {
+                                    Modifier.fillMaxWidth().aspectRatio(pageAspectRatio).padding(vertical = 5.dp)
+                                } else Modifier.fillMaxWidth().height(260.dp)
+                                Box(placeholder, contentAlignment = Alignment.Center) {
                                     if (pageFailed) Text("Não foi possível carregar a página ${index + 1}.", color = Muted)
                                     else CircularProgressIndicator(color = Yellow)
                                 }
