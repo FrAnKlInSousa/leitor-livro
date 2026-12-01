@@ -1,6 +1,7 @@
 package br.com.leitor
 
 import android.content.Intent
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
@@ -54,6 +55,8 @@ import java.io.ByteArrayInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.security.MessageDigest
+import kotlin.math.roundToInt
 import java.util.UUID
 import java.util.zip.ZipFile
 
@@ -74,9 +77,60 @@ private data class ReaderDocument(
 
 private data class BookChapter(val title: String, val anchor: String)
 
-class ReaderDiagnostics internal constructor(private val file: File) {
+internal class ReadingProgressStore(context: Context) {
+    private val preferences = context.getSharedPreferences("reading_progress", Context.MODE_PRIVATE)
+
+    fun keyFor(uri: Uri): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(uri.toString().toByteArray())
+        return "book_${digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }}"
+    }
+
+    fun load(key: String): Float = preferences.getFloat(key, 0f).coerceIn(0f, 1f)
+
+    fun save(key: String, progress: Float) {
+        preferences.edit().putFloat(key, progress.coerceIn(0f, 1f)).apply()
+    }
+}
+
+private class ReaderSettingsStore(context: Context) {
+    private val preferences = context.getSharedPreferences("reader_settings", Context.MODE_PRIVATE)
+    val minSpeed: Float get() = preferences.getFloat("min_speed", 0.1f).coerceIn(0.1f, 7f)
+    val maxSpeed: Float get() = preferences.getFloat("max_speed", 2.5f).coerceIn(minSpeed, 7f)
+
+    fun saveRange(min: Float, max: Float) {
+        preferences.edit().putFloat("min_speed", min.coerceIn(0.1f, 7f))
+            .putFloat("max_speed", max.coerceIn(min, 7f)).apply()
+    }
+
+    fun reset() {
+        preferences.edit().putFloat("min_speed", 0.1f).putFloat("max_speed", 2.5f).apply()
+    }
+}
+
+private fun speedSliderSteps(min: Float, max: Float): Int =
+    (((max - min) * 10).roundToInt() - 1).coerceAtLeast(0)
+
+private fun speedLabel(value: Float): String = "%.1f".format(Locale.getDefault(), value)
+
+class ReaderDiagnostics internal constructor(
+    private val file: File,
+    private val progressStore: ReadingProgressStore,
+) {
     private val lock = Any()
     private val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+    @Volatile private var progressKey: String? = null
+    @Volatile private var pendingRestore: Float? = null
+
+    fun selectBook(key: String, progress: Float) {
+        progressKey = key
+        pendingRestore = progress.coerceIn(0f, 1f)
+    }
+
+    fun takePendingRestore(): Float? {
+        val progress = pendingRestore
+        pendingRestore = null
+        return progress
+    }
 
     fun begin(bookTitle: String, details: String) {
         synchronized(lock) {
@@ -97,6 +151,11 @@ class ReaderDiagnostics internal constructor(private val file: File) {
     @JavascriptInterface
     fun fromWebView(message: String) = log("WEBVIEW $message")
 
+    @JavascriptInterface
+    fun saveProgress(progress: Double) {
+        progressKey?.let { progressStore.save(it, progress.toFloat()) }
+    }
+
     fun writeTo(output: OutputStream) {
         synchronized(lock) { file.inputStream().use { it.copyTo(output) } }
     }
@@ -105,14 +164,17 @@ class ReaderDiagnostics internal constructor(private val file: File) {
 }
 
 class MainActivity : ComponentActivity() {
-    private val diagnostics by lazy { ReaderDiagnostics(File(filesDir, "reader-diagnostics.txt")) }
+    private val progressStore by lazy { ReadingProgressStore(this) }
+    private val settingsStore by lazy { ReaderSettingsStore(this) }
+    private val diagnostics by lazy { ReaderDiagnostics(File(filesDir, "reader-diagnostics.txt"), progressStore) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { ReaderApp(::loadDocument, diagnostics) }
+        setContent { ReaderApp(::loadDocument, diagnostics, progressStore, settingsStore) }
     }
 
     private fun loadDocument(uri: Uri, onResult: (ReaderDocument) -> Unit) {
+        runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         val title = displayName(uri)
         val mime = contentResolver.getType(uri).orEmpty()
         val ext = title.substringAfterLast('.', "").lowercase()
@@ -355,6 +417,33 @@ blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35
   });
   window.ReaderDiagnostics?.fromWebView('DOCUMENT_READY imageCount=' + images.length + ' imagesWithSrc=' + images.filter(image => !!image.src).length);
 
+  let positionRestored = false, resumeIsReady = false, progressSaveTimer = 0;
+  const currentProgress = () => {
+    const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    return Math.max(0, Math.min(1, window.scrollY / max));
+  };
+  const saveReaderPosition = () => {
+    progressSaveTimer = 0;
+    if (resumeIsReady) window.ReaderDiagnostics?.saveProgress(currentProgress());
+  };
+  const scheduleProgressSave = () => {
+    if (resumeIsReady && !progressSaveTimer) progressSaveTimer = window.setTimeout(saveReaderPosition, 400);
+  };
+  window.addEventListener('scroll', scheduleProgressSave, { passive: true });
+  window.addEventListener('pagehide', saveReaderPosition);
+  window.saveReaderPosition = saveReaderPosition;
+  window.restoreReaderPosition = value => {
+    const applyRestore = () => {
+      if (positionRestored) return;
+      positionRestored = true;
+      const max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      window.scrollTo(0, max * Math.max(0, Math.min(1, Number(value) || 0)));
+      window.setTimeout(() => { resumeIsReady = true; saveReaderPosition(); }, 250);
+    };
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(applyRestore);
+    window.setTimeout(applyRestore, 1000);
+  };
+
   let speed = 0, previous = 0, frame = 0, fractionalScroll = 0;
   const tick = now => {
     if (speed <= 0) { frame = 0; previous = 0; return; }
@@ -389,7 +478,12 @@ private fun missingAsset() = WebResourceResponse(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics: ReaderDiagnostics) {
+private fun ReaderApp(
+    open: (Uri, (ReaderDocument) -> Unit) -> Unit,
+    diagnostics: ReaderDiagnostics,
+    progressStore: ReadingProgressStore,
+    settingsStore: ReaderSettingsStore,
+) {
     val context = LocalContext.current
     val scroll = rememberScrollState()
     val scope = rememberCoroutineScope()
@@ -401,11 +495,16 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics
     var chapters by remember { mutableStateOf<List<BookChapter>>(emptyList()) }
     var pdfPages by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
     var speed by remember { mutableFloatStateOf(0f) }
+    var minSpeed by remember { mutableFloatStateOf(settingsStore.minSpeed) }
+    var maxSpeed by remember { mutableFloatStateOf(settingsStore.maxSpeed) }
+    var resumeProgress by remember { mutableFloatStateOf(0f) }
     var running by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var webView by remember { mutableStateOf<WebView?>(null) }
     var canNavigateBack by remember { mutableStateOf(false) }
     var showAppMenu by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+    var currentProgressKey by remember { mutableStateOf<String?>(null) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val exportLogPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri != null) {
@@ -422,6 +521,11 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) open(uri) { document ->
+            val key = progressStore.keyFor(uri)
+            val savedProgress = progressStore.load(key)
+            currentProgressKey = key
+            resumeProgress = savedProgress
+            diagnostics.selectBook(key, savedProgress)
             title = document.title
             html = document.html.orEmpty()
             baseUrl = document.baseUrl ?: "file:///android_asset/"
@@ -431,18 +535,37 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics
             notice = document.error
             running = false
             canNavigateBack = false
+            speed = 0f
             scope.launch { scroll.scrollTo(0) }
         }
     }
     LaunchedEffect(running, speed, html, pdfPages, webView) {
         if (html.isNotBlank()) {
-            val pixelsPerSecond = if (running) 34f * speed / 20f else 0f
+            val pixelsPerSecond = if (running) 34f * speed else 0f
             webView?.evaluateJavascript("window.setReaderSpeed?.($pixelsPerSecond)", null)
         } else while (running && speed > 0f && isActive && pdfPages.isNotEmpty()) {
             delay(16)
-            val delta = 34f * speed / 20f * 0.016f
+            val delta = 34f * speed * 0.016f
             if (pdfPages.isNotEmpty()) scroll.scrollBy(delta)
             if (pdfPages.isNotEmpty() && scroll.value >= scroll.maxValue) running = false
+        }
+    }
+    LaunchedEffect(pdfPages, currentProgressKey, resumeProgress) {
+        if (pdfPages.isNotEmpty()) {
+            var layoutWaits = 0
+            while (isActive && scroll.maxValue == 0 && layoutWaits < 40) {
+                delay(100)
+                layoutWaits++
+            }
+            if (resumeProgress > 0f && scroll.maxValue > 0) {
+                scroll.scrollTo((scroll.maxValue * resumeProgress).toInt())
+            }
+            while (isActive) {
+                delay(500)
+                val key = currentProgressKey ?: continue
+                val max = scroll.maxValue
+                if (max > 0) progressStore.save(key, scroll.value.toFloat() / max.toFloat())
+            }
         }
     }
     MaterialTheme(colorScheme = darkColorScheme(primary = Yellow, background = Ink, surface = Ink, onSurface = Paper)) {
@@ -472,6 +595,19 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                     colors = NavigationDrawerItemDefaults.colors(unselectedContainerColor = Color.Transparent),
                 )
+                NavigationDrawerItem(
+                    label = { Text("Configurações", color = Paper, fontSize = 14.sp) },
+                    selected = false,
+                    icon = { Icon(Icons.Default.Settings, null, tint = Paper) },
+                    onClick = {
+                        scope.launch {
+                            drawerState.close()
+                            showSettingsDialog = true
+                        }
+                    },
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    colors = NavigationDrawerItemDefaults.colors(unselectedContainerColor = Color.Transparent),
+                )
                 HorizontalDivider(color = Color(0xFF393831))
                 LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
                     itemsIndexed(chapters) { _, chapter ->
@@ -496,16 +632,31 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics
         Scaffold(containerColor = Ink, snackbarHost = { SnackbarHost(snackbarHostState) }, bottomBar = {
             Column(Modifier.fillMaxWidth().background(Color(0xFF22221D)).padding(horizontal = 22.dp, vertical = 14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { running = !running; if (speed == 0f) speed = 20f }) {
+                    IconButton(onClick = {
+                        running = !running
+                        if (running && speed == 0f) speed = minSpeed
+                    }) {
                         Icon(if (running) Icons.Default.Pause else Icons.Default.PlayArrow, null, tint = Yellow)
                     }
                     Text(if (speed == 0f) "Rolagem automática desligada" else "Velocidade", color = Paper, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                    Text(if (speed == 0f) "OFF" else "${(speed / 20f).let { "%.1f".format(it) }}×", color = Yellow, fontWeight = FontWeight.Bold)
+                    Text(if (speed == 0f) "OFF" else "${speedLabel(speed)}×", color = Yellow, fontWeight = FontWeight.Bold)
                 }
-                Slider(value = speed, onValueChange = { speed = it; if (it == 0f) running = false }, valueRange = 0f..120f, colors = SliderDefaults.colors(thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color(0xFF48473E)))
+                val speedIntervals = ((maxSpeed - minSpeed) * 10).roundToInt().coerceAtLeast(0)
+                val speedSliderValue = if (speed <= 0f) 0f else
+                    (1 + ((speed.coerceIn(minSpeed, maxSpeed) - minSpeed) * 10).roundToInt()).toFloat()
+                Slider(
+                    value = speedSliderValue,
+                    onValueChange = {
+                        speed = if (it <= 0f) 0f else minSpeed + (it.roundToInt() - 1).coerceIn(0, speedIntervals) / 10f
+                        if (speed == 0f) running = false
+                    },
+                    valueRange = 0f..(speedIntervals + 1).toFloat(),
+                    steps = speedIntervals,
+                    colors = SliderDefaults.colors(thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color(0xFF48473E)),
+                )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Toque em play para começar", color = Muted, fontSize = 11.sp)
-                    Text("${(speed / 20f).let { "%.1f".format(it) }} linhas/s", color = Muted, fontSize = 11.sp)
+                    Text("${speedLabel(minSpeed)}×–${speedLabel(maxSpeed)}× · 0 desliga", color = Muted, fontSize = 11.sp)
+                    Text(if (speed == 0f) "desligado" else "${speedLabel(speed)}×", color = Muted, fontSize = 11.sp)
                 }
             }
         }) { padding ->
@@ -526,6 +677,14 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics
                                 onClick = {
                                     showAppMenu = false
                                     exportLogPicker.launch("reader-diagnostics.txt")
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Configurações") },
+                                leadingIcon = { Icon(Icons.Default.Settings, null) },
+                                onClick = {
+                                    showAppMenu = false
+                                    showSettingsDialog = true
                                 },
                             )
                         }
@@ -624,6 +783,12 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics
                                 diagnostics.log("WEBVIEW_HTTP_ERROR mainFrame=${request.isForMainFrame} url=${request.url} status=${response.statusCode} reason=${response.reasonPhrase}")
                             }
 
+                            override fun onPageFinished(view: WebView, url: String?) {
+                                diagnostics.takePendingRestore()?.let { progress ->
+                                    view.evaluateJavascript("window.restoreReaderPosition?.(${progress.toDouble()})", null)
+                                }
+                            }
+
                             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                                 canNavigateBack = view.canGoBack()
                             }
@@ -656,6 +821,56 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics
                 }
             }
         }
+      }
+      if (showSettingsDialog) {
+          AlertDialog(
+              onDismissRequest = { showSettingsDialog = false },
+              title = { Text("Configurações") },
+              text = {
+                  Column {
+                      Text("Velocidade mínima: ${speedLabel(minSpeed)}×", color = Paper)
+                      Slider(
+                          value = minSpeed,
+                          enabled = maxSpeed > 0.1f,
+                          onValueChange = { value ->
+                              minSpeed = value.coerceIn(0.1f, maxSpeed)
+                              settingsStore.saveRange(minSpeed, maxSpeed)
+                              if (speed > 0f && speed < minSpeed) speed = minSpeed
+                          },
+                          valueRange = 0.1f..maxSpeed,
+                          steps = speedSliderSteps(0.1f, maxSpeed),
+                      )
+                      Spacer(Modifier.height(8.dp))
+                      Text("Velocidade máxima: ${speedLabel(maxSpeed)}×", color = Paper)
+                      Slider(
+                          value = maxSpeed,
+                          enabled = minSpeed < 7f,
+                          onValueChange = { value ->
+                              maxSpeed = value.coerceIn(minSpeed, 7f)
+                              settingsStore.saveRange(minSpeed, maxSpeed)
+                              if (speed > maxSpeed) speed = maxSpeed
+                          },
+                          valueRange = minSpeed..7f,
+                          steps = speedSliderSteps(minSpeed, 7f),
+                      )
+                      Text("Ajuste em incrementos de 0,1×. A rolagem pode ser desligada na barra inferior.", color = Muted, fontSize = 12.sp)
+                  }
+              },
+              confirmButton = {
+                  TextButton(onClick = { showSettingsDialog = false }) { Text("Fechar", color = Yellow) }
+              },
+              dismissButton = {
+                  TextButton(onClick = {
+                      settingsStore.reset()
+                      minSpeed = 0.1f
+                      maxSpeed = 2.5f
+                      if (speed > maxSpeed) speed = maxSpeed
+                  }) { Text("Restaurar padrões", color = Yellow) }
+              },
+              containerColor = Color(0xFF22221D),
+              titleContentColor = Paper,
+              textContentColor = Paper,
+          )
       }
     }
 }
