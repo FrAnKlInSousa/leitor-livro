@@ -572,6 +572,7 @@ private fun ReaderApp(
       ModalNavigationDrawer(
         drawerState = drawerState,
         gesturesEnabled = false,
+        scrimColor = Ink.copy(alpha = 0.72f),
         drawerContent = {
             ModalDrawerSheet(drawerContainerColor = Color(0xFF22221D), modifier = Modifier.width(320.dp)) {
                 Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 16.dp)) {
@@ -579,7 +580,12 @@ private fun ReaderApp(
                     Spacer(Modifier.height(8.dp))
                     Text(title, color = Paper, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(6.dp))
-                    Text("CAPÍTULOS", color = Muted, fontSize = 11.sp, letterSpacing = 1.5.sp)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("CAPÍTULOS", color = Muted, fontSize = 11.sp, letterSpacing = 1.5.sp, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { scope.launch { drawerState.close() } }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                            Text("Fechar", color = Yellow)
+                        }
+                    }
                 }
                 HorizontalDivider(color = Color(0xFF393831))
                 NavigationDrawerItem(
@@ -672,6 +678,14 @@ private fun ReaderApp(
                         }
                         DropdownMenu(expanded = showAppMenu, onDismissRequest = { showAppMenu = false }) {
                             DropdownMenuItem(
+                                text = { Text("Abrir livro") },
+                                leadingIcon = { Icon(Icons.Default.FolderOpen, null) },
+                                onClick = {
+                                    showAppMenu = false
+                                    picker.launch(arrayOf("application/epub+zip", "application/pdf", "text/plain", "text/html", "*/*"))
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Exportar log de diagnóstico") },
                                 leadingIcon = { Icon(Icons.Default.FileDownload, null) },
                                 onClick = {
@@ -695,14 +709,6 @@ private fun ReaderApp(
                     IconButton(enabled = canNavigateBack, onClick = { webView?.goBack() }) {
                         Icon(Icons.Default.ArrowBack, "Voltar ao ponto anterior", tint = if (canNavigateBack) Yellow else Muted)
                     }
-                    IconButton(onClick = { picker.launch(arrayOf("application/epub+zip", "application/pdf", "text/plain", "text/html", "*/*")) }) {
-                        Icon(Icons.Default.FolderOpen, "Abrir livro", tint = Paper)
-                    }
-                    IconButton(onClick = {
-                        running = false
-                        if (pdfPages.isNotEmpty()) scope.launch { scroll.animateScrollTo(0) }
-                        else webView?.evaluateJavascript("window.scrollTo({top:0,behavior:'smooth'})", null)
-                    }) { Icon(Icons.Default.VerticalAlignTop, "Início", tint = Paper) }
                 }
                 HorizontalDivider(color = Color(0xFF393831))
                 if (html.isBlank() && pdfPages.isEmpty()) {
