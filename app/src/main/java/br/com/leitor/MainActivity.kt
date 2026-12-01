@@ -328,19 +328,22 @@ private fun htmlPage(content: String, headContent: String = ""): String = """
 <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 $headContent
 <style>
-html { scroll-behavior: auto; background: #171713 !important; }
-body { margin: 0; background: #171713 !important; color: #f5f1e8 !important; font: 20px/1.72 Georgia, serif; }
+html { scroll-behavior: auto; background: #171713 !important; width: 100%; max-width: 100%; overflow-x: hidden !important; }
+body { width: 100%; max-width: 100%; margin: 0; overflow-x: hidden !important; background: #171713 !important; color: #f5f1e8 !important; font: 20px/1.72 Georgia, serif; }
 body * { color: #f5f1e8 !important; background-color: transparent !important; }
-#reader { box-sizing: border-box; max-width: 820px; margin: 0 auto; padding: 30px 26px 70px; overflow-wrap: anywhere; }
+#reader { box-sizing: border-box; width: 100%; max-width: 820px; margin: 0 auto; padding: 30px 26px 70px; overflow-x: clip; overflow-wrap: anywhere; }
 p { margin: 0 0 1.15em; text-indent: 1.2em; } h1,h2,h3,h4,h5,h6 { line-height: 1.25; margin: 1.4em 0 .7em; }
-img,svg,video { max-width: 100%; height: auto; } table { max-width:100%; } a, a * { color: #f2c230 !important; }
+img,svg,video { display: block; max-width: 100%; height: auto; margin-left: auto; margin-right: auto; } table { max-width:100%; } a, a * { color: #f2c230 !important; }
 blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35; }
 </style></head><body><main id="reader">$content</main>
 <script>
 (() => {
   const reportImage = (image, index, event) => {
     const src = image.currentSrc || image.src || '';
-    window.ReaderDiagnostics?.fromWebView('IMAGE_' + event + ' index=' + index + ' src=' + src + ' complete=' + image.complete + ' natural=' + image.naturalWidth + 'x' + image.naturalHeight);
+    const rect = image.getBoundingClientRect();
+    const style = getComputedStyle(image);
+    const root = document.documentElement;
+    window.ReaderDiagnostics?.fromWebView('IMAGE_' + event + ' index=' + index + ' src=' + src + ' complete=' + image.complete + ' natural=' + image.naturalWidth + 'x' + image.naturalHeight + ' box=' + Math.round(rect.x) + ',' + Math.round(rect.y) + ',' + Math.round(rect.width) + ',' + Math.round(rect.height) + ' css=' + style.display + ',' + style.visibility + ',' + style.opacity + ',' + style.width + 'x' + style.height + ' max=' + style.maxWidth + ' doc=' + root.clientWidth + '/' + root.scrollWidth);
   };
   const images = Array.from(document.images);
   images.forEach((image, index) => {
