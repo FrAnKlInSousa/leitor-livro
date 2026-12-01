@@ -245,8 +245,8 @@ private class ReaderNavigationBridge(private val onInternalLink: (Float) -> Unit
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @JavascriptInterface
-    fun onInternalLink(scrollY: Float) {
-        mainHandler.post { onInternalLink(scrollY.coerceAtLeast(0f)) }
+    fun onInternalLink(scrollY: Double) {
+        mainHandler.post { onInternalLink(scrollY.toFloat().coerceAtLeast(0f)) }
     }
 }
 
@@ -591,9 +591,15 @@ blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35
   window.ReaderDiagnostics?.fromWebView('DOCUMENT_READY imageCount=' + images.length + ' imagesWithSrc=' + images.filter(image => !!image.src).length);
 
   document.addEventListener('click', event => {
-    const link = event.target.closest && event.target.closest('a[href]');
-    if (link && link.getAttribute('href')?.startsWith('#')) {
-      window.ReaderNavigation?.onInternalLink(window.scrollY);
+    const rawTarget = event.target;
+    const element = rawTarget && (rawTarget.nodeType === 1 ? rawTarget : rawTarget.parentElement);
+    const link = element?.closest?.('a[href]');
+    if (!link) return;
+    let destination;
+    try { destination = new URL(link.href, document.baseURI); } catch (_) { return; }
+    if (destination.origin === window.location.origin && destination.pathname.startsWith('/epub/')) {
+      window.ReaderDiagnostics?.fromWebView('INTERNAL_LINK_CLICK href=' + link.getAttribute('href') + ' y=' + window.scrollY);
+      window.ReaderNavigation?.onInternalLink(Number(window.scrollY));
     }
   }, true);
 
