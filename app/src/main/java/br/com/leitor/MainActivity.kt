@@ -215,8 +215,8 @@ class MainActivity : ComponentActivity() {
                                     if (!node.hasAttr("height")) node.attr("height", bounds.outHeight.toString())
                                 }
                             }
-                            node.attr("data-reader-src", resolvedResource)
-                            node.attr("src", "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=")
+                            node.attr("src", resolvedResource)
+                            node.removeAttr("data-reader-src")
                             node.removeAttr("loading")
                             node.attr("decoding", "async")
                         }
@@ -295,38 +295,27 @@ blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35
 </style></head><body><main id="reader">$content</main>
 <script>
 (() => {
-  let imageCheckTimer = 0;
-  const loadNearbyImages = () => {
-    imageCheckTimer = 0;
-    const limit = window.innerHeight + 1000;
-    document.querySelectorAll('img[data-reader-src]').forEach(image => {
-      const rect = image.getBoundingClientRect();
-      if (rect.bottom < -1000 || rect.top > limit) return;
-      image.src = image.getAttribute('data-reader-src');
-      image.removeAttribute('data-reader-src');
-    });
-  };
-  const scheduleImageCheck = () => {
-    if (!imageCheckTimer) imageCheckTimer = window.setTimeout(loadNearbyImages, 100);
-  };
-  window.addEventListener('scroll', scheduleImageCheck, { passive: true });
-  window.addEventListener('resize', scheduleImageCheck, { passive: true });
-  loadNearbyImages();
-
-  let speed = 0, previous = 0, frame = 0;
+  let speed = 0, previous = 0, frame = 0, fractionalScroll = 0;
   const tick = now => {
     if (speed <= 0) { frame = 0; previous = 0; return; }
-    if (previous) window.scrollBy(0, speed * (now - previous) / 1000);
+    if (previous) {
+      fractionalScroll += speed * (now - previous) / 1000;
+      const wholePixels = Math.floor(fractionalScroll);
+      if (wholePixels > 0) {
+        window.scrollBy(0, wholePixels);
+        fractionalScroll -= wholePixels;
+      }
+    }
     previous = now;
     if (window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1) {
-      speed = 0; frame = 0; return;
+      speed = 0; frame = 0; fractionalScroll = 0; return;
     }
     frame = requestAnimationFrame(tick);
   };
   window.setReaderSpeed = value => {
     speed = Math.max(0, Number(value) || 0);
-    if (speed === 0) { cancelAnimationFrame(frame); frame = 0; previous = 0; }
-    else if (!frame) { previous = 0; frame = requestAnimationFrame(tick); }
+    if (speed === 0) { cancelAnimationFrame(frame); frame = 0; previous = 0; fractionalScroll = 0; }
+    else if (!frame) { previous = 0; fractionalScroll = 0; frame = requestAnimationFrame(tick); }
   };
 })();
 </script></body></html>
