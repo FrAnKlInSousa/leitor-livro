@@ -445,27 +445,29 @@ blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35
     window.setTimeout(applyRestore, 1000);
   };
 
-  let speed = 0, previous = 0, frame = 0, fractionalScroll = 0;
+  let speed = 0, frame = 0, scrollStartTime = 0, scrollStartY = 0;
   const tick = now => {
-    if (speed <= 0) { frame = 0; previous = 0; return; }
-    if (previous) {
-      fractionalScroll += speed * (now - previous) / 1000;
-      const wholePixels = Math.floor(fractionalScroll);
-      if (wholePixels > 0) {
-        window.scrollBy(0, wholePixels);
-        fractionalScroll -= wholePixels;
-      }
-    }
-    previous = now;
+    if (speed <= 0) { frame = 0; return; }
+    const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    window.scrollTo(0, Math.min(maxScroll, scrollStartY + speed * (now - scrollStartTime) / 1000));
     if (window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1) {
-      speed = 0; frame = 0; fractionalScroll = 0; return;
+      speed = 0; frame = 0; return;
     }
     frame = requestAnimationFrame(tick);
   };
   window.setReaderSpeed = value => {
+    const now = performance.now();
+    if (frame) {
+      scrollStartY = window.scrollY;
+      scrollStartTime = now;
+    }
     speed = Math.max(0, Number(value) || 0);
-    if (speed === 0) { cancelAnimationFrame(frame); frame = 0; previous = 0; fractionalScroll = 0; }
-    else if (!frame) { previous = 0; fractionalScroll = 0; frame = requestAnimationFrame(tick); }
+    if (speed === 0) { cancelAnimationFrame(frame); frame = 0; }
+    else if (!frame) {
+      scrollStartY = window.scrollY;
+      scrollStartTime = now;
+      frame = requestAnimationFrame(tick);
+    }
   };
 })();
 </script></body></html>
@@ -548,11 +550,21 @@ private fun ReaderApp(
         if (html.isNotBlank()) {
             val pixelsPerSecond = if (running) 34f * speed else 0f
             webView?.evaluateJavascript("window.setReaderSpeed?.($pixelsPerSecond)", null)
-        } else while (running && speed > 0f && isActive && pdfPages.isNotEmpty()) {
+        } else {
+          var fractionalPixels = 0f
+          var previousFrameNanos = System.nanoTime()
+          while (running && speed > 0f && isActive && pdfPages.isNotEmpty()) {
             delay(16)
-            val delta = 34f * speed * 0.016f
-            if (pdfPages.isNotEmpty()) scroll.scrollBy(delta)
+            val now = System.nanoTime()
+            fractionalPixels += 34f * speed * ((now - previousFrameNanos) / 1_000_000_000f)
+            previousFrameNanos = now
+            val wholePixels = fractionalPixels.toInt()
+            if (wholePixels > 0 && pdfPages.isNotEmpty()) {
+                scroll.scrollBy(wholePixels.toFloat())
+                fractionalPixels -= wholePixels
+            }
             if (pdfPages.isNotEmpty() && scroll.value >= scroll.maxValue) running = false
+          }
         }
     }
     LaunchedEffect(pdfPages, currentProgressKey, resumeProgress) {
@@ -639,10 +651,6 @@ private fun ReaderApp(
                     steps = speedIntervals,
                     colors = SliderDefaults.colors(thumbColor = Yellow, activeTrackColor = Yellow, inactiveTrackColor = Color(0xFF48473E)),
                 )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("${speedLabel(minSpeed)}×–${speedLabel(maxSpeed)}× · 0 desliga", color = Muted, fontSize = 11.sp)
-                    Text(if (speed == 0f) "desligado" else "${speedLabel(speed)}×", color = Muted, fontSize = 11.sp)
-                }
             }
         }) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
