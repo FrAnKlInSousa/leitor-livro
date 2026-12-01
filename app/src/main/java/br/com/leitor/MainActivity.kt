@@ -22,6 +22,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -501,7 +502,9 @@ private fun ReaderApp(
     var running by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var webView by remember { mutableStateOf<WebView?>(null) }
-    var canNavigateBack by remember { mutableStateOf(false) }
+    var showReturnButton by remember { mutableStateOf(false) }
+    var suppressNextHistoryReturn by remember { mutableStateOf(false) }
+    var lastVisitedUrl by remember { mutableStateOf<String?>(null) }
     var showAppMenu by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var currentProgressKey by remember { mutableStateOf<String?>(null) }
@@ -534,7 +537,9 @@ private fun ReaderApp(
             pdfPages = document.pdfPages
             notice = document.error
             running = false
-            canNavigateBack = false
+            showReturnButton = false
+            suppressNextHistoryReturn = false
+            lastVisitedUrl = null
             speed = 0f
             scope.launch { scroll.scrollTo(0) }
         }
@@ -569,6 +574,7 @@ private fun ReaderApp(
         }
     }
     MaterialTheme(colorScheme = darkColorScheme(primary = Yellow, background = Ink, surface = Ink, onSurface = Paper)) {
+      Box(Modifier.fillMaxSize()) {
       ModalNavigationDrawer(
         drawerState = drawerState,
         gesturesEnabled = false,
@@ -587,33 +593,6 @@ private fun ReaderApp(
                         }
                     }
                 }
-                HorizontalDivider(color = Color(0xFF393831))
-                NavigationDrawerItem(
-                    label = { Text("Exportar log de diagnóstico", color = Yellow, fontSize = 14.sp) },
-                    selected = false,
-                    icon = { Icon(Icons.Default.FileDownload, null, tint = Yellow) },
-                    onClick = {
-                        scope.launch {
-                            drawerState.close()
-                            exportLogPicker.launch("reader-diagnostics.txt")
-                        }
-                    },
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    colors = NavigationDrawerItemDefaults.colors(unselectedContainerColor = Color.Transparent),
-                )
-                NavigationDrawerItem(
-                    label = { Text("Configurações", color = Paper, fontSize = 14.sp) },
-                    selected = false,
-                    icon = { Icon(Icons.Default.Settings, null, tint = Paper) },
-                    onClick = {
-                        scope.launch {
-                            drawerState.close()
-                            showSettingsDialog = true
-                        }
-                    },
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                    colors = NavigationDrawerItemDefaults.colors(unselectedContainerColor = Color.Transparent),
-                )
                 HorizontalDivider(color = Color(0xFF393831))
                 LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
                     itemsIndexed(chapters) { _, chapter ->
@@ -706,8 +685,25 @@ private fun ReaderApp(
                     IconButton(enabled = chapters.isNotEmpty(), onClick = { scope.launch { drawerState.open() } }) {
                         Icon(Icons.Default.Menu, "Capítulos", tint = if (chapters.isNotEmpty()) Paper else Muted)
                     }
-                    IconButton(enabled = canNavigateBack, onClick = { webView?.goBack() }) {
-                        Icon(Icons.Default.ArrowBack, "Voltar ao ponto anterior", tint = if (canNavigateBack) Yellow else Muted)
+                }
+                if (showReturnButton) {
+                    Row(
+                        Modifier.fillMaxWidth().background(Color(0xFF22221D)).padding(horizontal = 14.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = {
+                            showReturnButton = false
+                            suppressNextHistoryReturn = true
+                            webView?.goBack()
+                            scope.launch {
+                                delay(1000)
+                                suppressNextHistoryReturn = false
+                            }
+                        }) {
+                            Icon(Icons.Default.ArrowBack, null, tint = Yellow)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Voltar ao ponto anterior", color = Yellow)
+                        }
                     }
                 }
                 HorizontalDivider(color = Color(0xFF393831))
@@ -796,7 +792,13 @@ private fun ReaderApp(
                             }
 
                             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-                                canNavigateBack = view.canGoBack()
+                                val previousUrl = lastVisitedUrl
+                                if (suppressNextHistoryReturn) {
+                                    suppressNextHistoryReturn = false
+                                } else if (previousUrl != null && previousUrl != "about:blank" && url != null && url != previousUrl && view.canGoBack()) {
+                                    showReturnButton = true
+                                }
+                                lastVisitedUrl = url
                             }
                         }
                     }
@@ -826,6 +828,14 @@ private fun ReaderApp(
                     )
                 }
             }
+        }
+      }
+        if (drawerState.isOpen) {
+            Box(
+                Modifier.fillMaxSize().padding(start = 320.dp).clickable {
+                    scope.launch { drawerState.close() }
+                },
+            )
         }
       }
       if (showSettingsDialog) {
