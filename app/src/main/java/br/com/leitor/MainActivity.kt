@@ -112,6 +112,7 @@ private class PdfPageSource(private val tempDirectory: File, pdfFile: File) : Re
             val width = (page.width * scale).roundToInt().coerceAtLeast(1)
             val height = (page.height * scale).roundToInt().coerceAtLeast(1)
             return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bitmap ->
+                bitmap.eraseColor(AndroidColor.WHITE)
                 page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
             }
         }
