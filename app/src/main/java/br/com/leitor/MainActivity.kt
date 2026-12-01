@@ -9,6 +9,8 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -237,6 +239,15 @@ class ReaderDiagnostics internal constructor(
     }
 
     fun location(): String = file.absolutePath
+}
+
+private class ReaderNavigationBridge(private val onInternalLink: (Float) -> Unit) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @JavascriptInterface
+    fun onInternalLink(scrollY: Float) {
+        mainHandler.post { onInternalLink(scrollY.coerceAtLeast(0f)) }
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -579,6 +590,13 @@ blockquote { margin-left: 1em; padding-left: 1em; border-left: 3px solid #d1ad35
   });
   window.ReaderDiagnostics?.fromWebView('DOCUMENT_READY imageCount=' + images.length + ' imagesWithSrc=' + images.filter(image => !!image.src).length);
 
+  document.addEventListener('click', event => {
+    const link = event.target.closest && event.target.closest('a[href]');
+    if (link && link.getAttribute('href')?.startsWith('#')) {
+      window.ReaderNavigation?.onInternalLink(window.scrollY);
+    }
+  }, true);
+
   let positionRestored = false, resumeIsReady = false, progressSaveTimer = 0;
   const currentProgress = () => {
     const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
@@ -669,8 +687,7 @@ private fun ReaderApp(
     var notice by remember { mutableStateOf<String?>(null) }
     var webView by remember { mutableStateOf<WebView?>(null) }
     var showReturnButton by remember { mutableStateOf(false) }
-    var suppressNextHistoryReturn by remember { mutableStateOf(false) }
-    var lastVisitedUrl by remember { mutableStateOf<String?>(null) }
+    var returnScrollY by remember { mutableFloatStateOf(0f) }
     var showAppMenu by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var currentProgressKey by remember { mutableStateOf<String?>(null) }
@@ -704,8 +721,7 @@ private fun ReaderApp(
             notice = document.error
             running = false
             showReturnButton = false
-            suppressNextHistoryReturn = false
-            lastVisitedUrl = null
+            returnScrollY = 0f
             speed = 0f
         }
     }
@@ -882,12 +898,7 @@ private fun ReaderApp(
                     ) {
                         TextButton(onClick = {
                             showReturnButton = false
-                            suppressNextHistoryReturn = true
-                            webView?.goBack()
-                            scope.launch {
-                                delay(1000)
-                                suppressNextHistoryReturn = false
-                            }
+                            webView?.evaluateJavascript("window.scrollTo({top:${returnScrollY.toInt()},behavior:'smooth'})", null)
                         }) {
                             Icon(Icons.Default.ArrowBack, null, tint = Yellow)
                             Spacer(Modifier.width(8.dp))
@@ -997,15 +1008,6 @@ private fun ReaderApp(
                                 }
                             }
 
-                            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-                                val previousUrl = lastVisitedUrl
-                                if (suppressNextHistoryReturn) {
-                                    suppressNextHistoryReturn = false
-                                } else if (previousUrl != null && previousUrl != "about:blank" && url != null && url != previousUrl && view.canGoBack()) {
-                                    showReturnButton = true
-                                }
-                                lastVisitedUrl = url
-                            }
                         }
                     }
                     AndroidView(
@@ -1020,6 +1022,10 @@ private fun ReaderApp(
                                 settings.loadsImagesAutomatically = true
                                 webViewClient = readerClient
                                 addJavascriptInterface(diagnostics, "ReaderDiagnostics")
+                                addJavascriptInterface(ReaderNavigationBridge { position ->
+                                    returnScrollY = position
+                                    showReturnButton = true
+                                }, "ReaderNavigation")
                                 webView = this
                             }
                         },
