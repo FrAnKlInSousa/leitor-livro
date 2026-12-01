@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.webkit.WebResourceRequest
@@ -20,6 +21,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -27,8 +29,8 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -39,13 +41,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
 import org.json.JSONObject
@@ -53,6 +59,8 @@ import java.io.File
 import java.io.OutputStream
 import java.net.URI
 import java.io.ByteArrayInputStream
+import java.io.FileOutputStream
+import java.io.Closeable
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,6 +68,7 @@ import java.security.MessageDigest
 import kotlin.math.roundToInt
 import java.util.UUID
 import java.util.zip.ZipFile
+import com.github.junrar.Archive
 
 private val Ink = Color(0xFF171713)
 private val Paper = Color(0xFFF5F1E8)
@@ -72,11 +81,77 @@ private data class ReaderDocument(
     val baseUrl: String? = null,
     val assetRoot: File? = null,
     val chapters: List<BookChapter> = emptyList(),
-    val pdfPages: List<Bitmap> = emptyList(),
+    val pageSource: ReaderPageSource? = null,
     val error: String? = null,
 )
 
 private data class BookChapter(val title: String, val anchor: String)
+
+private interface ReaderPageSource : Closeable {
+    val pageCount: Int
+    fun renderPage(index: Int, targetWidthPx: Int): Bitmap
+}
+
+private class PdfPageSource(private val tempDirectory: File, pdfFile: File) : ReaderPageSource {
+    private val descriptor = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+    private val renderer = try {
+        PdfRenderer(descriptor)
+    } catch (error: Throwable) {
+        descriptor.close()
+        throw error
+    }
+    override val pageCount: Int = renderer.pageCount
+
+    @Synchronized
+    override fun renderPage(index: Int, targetWidthPx: Int): Bitmap {
+        renderer.openPage(index).use { page ->
+            val scale = minOf(targetWidthPx.coerceAtLeast(480).toFloat() / page.width, 2400f / page.height)
+                .coerceAtMost(2f)
+            val width = (page.width * scale).roundToInt().coerceAtLeast(1)
+            val height = (page.height * scale).roundToInt().coerceAtLeast(1)
+            return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bitmap ->
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        runCatching { renderer.close() }
+        runCatching { descriptor.close() }
+        tempDirectory.deleteRecursively()
+    }
+}
+
+private class ImagePageSource(private val directory: File, private val pages: List<File>) : ReaderPageSource {
+    override val pageCount: Int get() = pages.size
+
+    @Synchronized
+    override fun renderPage(index: Int, targetWidthPx: Int): Bitmap {
+        val file = pages[index]
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > targetWidthPx || bounds.outHeight / sampleSize > 3000) {
+            sampleSize *= 2
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }) ?: error("Não foi possível decodificar a imagem ${file.name}")
+    }
+
+    @Synchronized
+    override fun close() {
+        directory.deleteRecursively()
+    }
+}
+
+private val comicImageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
+
+private fun naturalPageKey(path: String): String = Regex("\\d+").replace(path.lowercase(Locale.ROOT)) { match ->
+    match.value.padStart(12, '0')
+}
 
 internal class ReadingProgressStore(context: Context) {
     private val preferences = context.getSharedPreferences("reading_progress", Context.MODE_PRIVATE)
@@ -183,6 +258,8 @@ class MainActivity : ComponentActivity() {
         diagnostics.log("OPEN uriScheme=${uri.scheme} mime=$mime ext=$ext")
         when {
             mime == "application/pdf" || ext == "pdf" -> openPdf(uri, title, onResult)
+            ext == "cbr" || mime.contains("comicbook-rar") -> openComicArchive(uri, title, isRar = true, onResult = onResult)
+            ext == "cbz" || mime.contains("comicbook+zip") -> openComicArchive(uri, title, isRar = false, onResult = onResult)
             mime == "text/plain" || ext == "txt" -> runCatching {
                 contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
             }.onSuccess { raw -> onResult(ReaderDocument(title, textHtml(raw), "file:///android_asset/")) }
@@ -191,8 +268,8 @@ class MainActivity : ComponentActivity() {
                 contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
             }.onSuccess { onResult(ReaderDocument(title, Jsoup.parse(it).html(), "file:///android_asset/")) }
                 .onFailure { onResult(ReaderDocument(title, error = "Não foi possível abrir este arquivo HTML.")) }
-            mime == "application/epub+zip" || ext == "epub" || mime.contains("zip") -> openEpub(uri, title, onResult)
-            else -> onResult(ReaderDocument(title, error = "Formato não reconhecido. Abra um EPUB, PDF, TXT ou HTML."))
+            mime == "application/epub+zip" || ext == "epub" -> openEpub(uri, title, onResult)
+            else -> onResult(ReaderDocument(title, error = "Formato não reconhecido. Abra EPUB, PDF, CBR, CBZ, TXT ou HTML."))
         }
     }
 
@@ -204,21 +281,105 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openPdf(uri: Uri, title: String, onResult: (ReaderDocument) -> Unit) {
-        runCatching {
-            contentResolver.openFileDescriptor(uri, "r")!!.use { fd ->
-                PdfRenderer(fd).use { renderer ->
-                    (0 until renderer.pageCount).map { index ->
-                        renderer.openPage(index).use { page ->
-                            val width = 1000
-                            Bitmap.createBitmap(width, width * page.height / page.width, Bitmap.Config.ARGB_8888).also {
-                                page.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+        lifecycleScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val directory = File(cacheDir, "reader-pages/${UUID.randomUUID()}").apply { mkdirs() }
+                    val pdfFile = File(directory, "book.pdf")
+                    try {
+                        contentResolver.openInputStream(uri)!!.use { input -> pdfFile.outputStream().use(input::copyTo) }
+                        PdfPageSource(directory, pdfFile).also { source ->
+                            if (source.pageCount <= 0) {
+                                source.close()
+                                error("PDF sem páginas")
                             }
                         }
+                    } catch (error: Throwable) {
+                        directory.deleteRecursively()
+                        throw error
                     }
                 }
             }
-        }.onSuccess { pages -> onResult(ReaderDocument(title, pdfPages = pages)) }
-            .onFailure { onResult(ReaderDocument(title, error = "Não foi possível abrir este PDF. Tente selecionar o arquivo novamente.")) }
+            result.onSuccess { source ->
+                diagnostics.log("PDF_READY pages=${source.pageCount}")
+                onResult(ReaderDocument(title, pageSource = source))
+            }.onFailure { error ->
+                diagnostics.log("PDF_ERROR ${error.stackTraceToString()}")
+                onResult(ReaderDocument(title, error = "Não foi possível abrir este PDF. O arquivo pode estar protegido ou corrompido."))
+            }
+        }
+    }
+
+    private fun openComicArchive(uri: Uri, title: String, isRar: Boolean, onResult: (ReaderDocument) -> Unit) {
+        lifecycleScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val directory = File(cacheDir, "reader-pages/${UUID.randomUUID()}").apply { mkdirs() }
+                    val archiveFile = File(directory, if (isRar) "comic.cbr" else "comic.cbz")
+                    try {
+                        contentResolver.openInputStream(uri)!!.use { input -> archiveFile.outputStream().use(input::copyTo) }
+                        val pages = if (isRar) extractRarPages(archiveFile, directory) else extractZipPages(archiveFile, directory)
+                        require(pages.isNotEmpty()) { "O arquivo não contém imagens de páginas reconhecidas" }
+                        ImagePageSource(directory, pages)
+                    } catch (error: Throwable) {
+                        directory.deleteRecursively()
+                        throw error
+                    }
+                }
+            }
+            result.onSuccess { source ->
+                diagnostics.log("COMIC_READY rar=$isRar pages=${source.pageCount}")
+                onResult(ReaderDocument(title, pageSource = source))
+            }.onFailure { error ->
+                diagnostics.log("COMIC_ERROR rar=$isRar ${error.stackTraceToString()}")
+                val format = if (isRar) "CBR/RAR" else "CBZ/ZIP"
+                onResult(ReaderDocument(title, error = "Não foi possível abrir este arquivo $format. Verifique se está íntegro e não está protegido por senha."))
+            }
+        }
+    }
+
+    private fun archiveOutputFile(root: File, archivePath: String): File {
+        val safeRelativePath = archivePath.replace('\\', '/').removePrefix("/")
+        val rootPath = root.canonicalPath + File.separator
+        val output = File(root, safeRelativePath).canonicalFile
+        require(output.path.startsWith(rootPath)) { "Caminho inválido dentro do arquivo" }
+        return output
+    }
+
+    private fun extractZipPages(archiveFile: File, directory: File): List<File> {
+        val pages = mutableListOf<File>()
+        ZipFile(archiveFile).use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                val extension = entry.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                if (entry.isDirectory || extension !in comicImageExtensions) continue
+                val output = archiveOutputFile(directory, entry.name)
+                output.parentFile?.mkdirs()
+                zip.getInputStream(entry).use { input -> output.outputStream().use(input::copyTo) }
+                pages += output
+            }
+        }
+        return pages.sortedWith(compareBy<File>({ naturalPageKey(it.relativeTo(directory).path) }, { it.path.lowercase(Locale.ROOT) }))
+    }
+
+    private fun extractRarPages(archiveFile: File, directory: File): List<File> {
+        val pages = mutableListOf<File>()
+        Archive(archiveFile).use { archive ->
+            var header = archive.nextFileHeader()
+            while (header != null) {
+                val name = header.fileName
+                val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                if (!header.isDirectory && extension in comicImageExtensions) {
+                    val output = archiveOutputFile(directory, name)
+                    output.parentFile?.mkdirs()
+                    FileOutputStream(output).use { stream -> archive.extractFile(header, stream) }
+                    pages += output
+                }
+                header = archive.nextFileHeader()
+            }
+        }
+        return pages.sortedWith(compareBy<File>({ naturalPageKey(it.relativeTo(directory).path) }, { it.path.lowercase(Locale.ROOT) }))
     }
 
     private fun openEpub(uri: Uri, title: String, onResult: (ReaderDocument) -> Unit) {
@@ -488,7 +649,10 @@ private fun ReaderApp(
     settingsStore: ReaderSettingsStore,
 ) {
     val context = LocalContext.current
-    val scroll = rememberScrollState()
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val pageListState = rememberLazyListState()
+    val targetPageWidthPx = with(density) { (configuration.screenWidthDp.dp - 32.dp).toPx().roundToInt().coerceAtLeast(480) }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var title by remember { mutableStateOf("O livro começa aqui") }
@@ -496,7 +660,7 @@ private fun ReaderApp(
     var baseUrl by remember { mutableStateOf("file:///android_asset/") }
     var assetRoot by remember { mutableStateOf<File?>(null) }
     var chapters by remember { mutableStateOf<List<BookChapter>>(emptyList()) }
-    var pdfPages by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
+    var pageSource by remember { mutableStateOf<ReaderPageSource?>(null) }
     var speed by remember { mutableFloatStateOf(0f) }
     var minSpeed by remember { mutableFloatStateOf(settingsStore.minSpeed) }
     var maxSpeed by remember { mutableFloatStateOf(settingsStore.maxSpeed) }
@@ -536,52 +700,66 @@ private fun ReaderApp(
             baseUrl = document.baseUrl ?: "file:///android_asset/"
             assetRoot = document.assetRoot
             chapters = document.chapters
-            pdfPages = document.pdfPages
+            pageSource = document.pageSource
             notice = document.error
             running = false
             showReturnButton = false
             suppressNextHistoryReturn = false
             lastVisitedUrl = null
             speed = 0f
-            scope.launch { scroll.scrollTo(0) }
         }
     }
-    LaunchedEffect(running, speed, html, pdfPages, webView) {
+    DisposableEffect(pageSource) {
+        val oldSource = pageSource
+        onDispose {
+            oldSource?.let { source -> scope.launch(Dispatchers.IO) { source.close() } }
+        }
+    }
+    LaunchedEffect(running, speed, html, pageSource, webView) {
         if (html.isNotBlank()) {
             val pixelsPerSecond = if (running) 34f * speed else 0f
             webView?.evaluateJavascript("window.setReaderSpeed?.($pixelsPerSecond)", null)
         } else {
           var fractionalPixels = 0f
           var previousFrameNanos = System.nanoTime()
-          while (running && speed > 0f && isActive && pdfPages.isNotEmpty()) {
+          while (running && speed > 0f && isActive && pageSource != null) {
             delay(16)
             val now = System.nanoTime()
             fractionalPixels += 34f * speed * ((now - previousFrameNanos) / 1_000_000_000f)
             previousFrameNanos = now
             val wholePixels = fractionalPixels.toInt()
-            if (wholePixels > 0 && pdfPages.isNotEmpty()) {
-                scroll.scrollBy(wholePixels.toFloat())
+            if (wholePixels > 0 && pageSource != null) {
+                pageListState.scrollBy(wholePixels.toFloat())
                 fractionalPixels -= wholePixels
             }
-            if (pdfPages.isNotEmpty() && scroll.value >= scroll.maxValue) running = false
+            if (pageSource != null && !pageListState.canScrollForward) running = false
           }
         }
     }
-    LaunchedEffect(pdfPages, currentProgressKey, resumeProgress) {
-        if (pdfPages.isNotEmpty()) {
+    LaunchedEffect(pageSource, currentProgressKey, resumeProgress) {
+        val source = pageSource ?: return@LaunchedEffect
+        if (source.pageCount > 0) {
+            delay(100)
             var layoutWaits = 0
-            while (isActive && scroll.maxValue == 0 && layoutWaits < 40) {
+            while (isActive && pageListState.layoutInfo.totalItemsCount != source.pageCount && layoutWaits < 40) {
                 delay(100)
                 layoutWaits++
             }
-            if (resumeProgress > 0f && scroll.maxValue > 0) {
-                scroll.scrollTo((scroll.maxValue * resumeProgress).toInt())
+            if (pageListState.layoutInfo.totalItemsCount != source.pageCount) return@LaunchedEffect
+            pageListState.scrollToItem(0)
+            if (resumeProgress > 0f) {
+                val pageIndex = (source.pageCount * resumeProgress).toInt().coerceIn(0, source.pageCount - 1)
+                pageListState.scrollToItem(pageIndex)
             }
             while (isActive) {
                 delay(500)
                 val key = currentProgressKey ?: continue
-                val max = scroll.maxValue
-                if (max > 0) progressStore.save(key, scroll.value.toFloat() / max.toFloat())
+                val index = pageListState.firstVisibleItemIndex
+                val visiblePage = pageListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+                val withinPage = if (visiblePage != null && visiblePage.size > 0) {
+                    pageListState.firstVisibleItemScrollOffset.toFloat() / visiblePage.size
+                } else 0f
+                progressStore.save(key, ((index + withinPage) / source.pageCount).coerceIn(0f, 1f))
             }
         }
     }
@@ -594,7 +772,10 @@ private fun ReaderApp(
         drawerContent = {
             ModalDrawerSheet(drawerContainerColor = Color(0xFF22221D), modifier = Modifier.width(320.dp)) {
                 Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 16.dp)) {
-                    Text("ENTRELINHAS", color = Yellow, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("ENTRELINHAS", color = Yellow, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp, modifier = Modifier.weight(1f))
+                        Text("v${BuildConfig.VERSION_NAME}", color = Muted, fontSize = 11.sp)
+                    }
                     Spacer(Modifier.height(8.dp))
                     Text(title, color = Paper, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(6.dp))
@@ -715,7 +896,7 @@ private fun ReaderApp(
                     }
                 }
                 HorizontalDivider(color = Color(0xFF393831))
-                if (html.isBlank() && pdfPages.isEmpty()) {
+                if (html.isBlank() && pageSource == null) {
                     Column(Modifier.fillMaxSize().padding(28.dp), verticalArrangement = Arrangement.Center) {
                         Text("LEITURA SEM PRESSA", color = Yellow, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.8.sp)
                         Spacer(Modifier.height(18.dp))
@@ -728,12 +909,29 @@ private fun ReaderApp(
                         }
                         notice?.let { Spacer(Modifier.height(14.dp)); Text(it, color = Yellow, fontSize = 13.sp) }
                         Spacer(Modifier.height(38.dp))
-                        Text("EPUB  ·  PDF  ·  TXT  ·  HTML", color = Muted, fontSize = 11.sp, letterSpacing = 1.5.sp)
+                        Text("EPUB  ·  PDF  ·  CBR  ·  CBZ  ·  TXT  ·  HTML", color = Muted, fontSize = 11.sp, letterSpacing = 1.5.sp)
                     }
-                } else if (pdfPages.isNotEmpty()) {
-                    Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
-                        pdfPages.forEachIndexed { index, bitmap ->
-                            Image(bitmap.asImageBitmap(), "Página ${index + 1}", Modifier.fillMaxWidth().padding(vertical = 5.dp), contentScale = ContentScale.FillWidth)
+                } else if (pageSource != null) {
+                    val source = requireNotNull(pageSource)
+                    LazyColumn(state = pageListState, contentPadding = PaddingValues(bottom = 12.dp)) {
+                        items(count = source.pageCount, key = { it }) { index ->
+                            var pageFailed by remember(source, index) { mutableStateOf(false) }
+                            val bitmap by produceState<Bitmap?>(null, source, index, targetPageWidthPx) {
+                                val result = runCatching {
+                                    withContext(Dispatchers.IO) { source.renderPage(index, targetPageWidthPx) }
+                                }
+                                value = result.getOrNull()
+                                pageFailed = result.isFailure
+                                result.exceptionOrNull()?.let { diagnostics.log("PAGE_RENDER_ERROR index=$index ${it.message}") }
+                            }
+                            if (bitmap != null) {
+                                Image(bitmap!!.asImageBitmap(), "Página ${index + 1}", Modifier.fillMaxWidth().padding(vertical = 5.dp), contentScale = ContentScale.FillWidth)
+                            } else {
+                                Box(Modifier.fillMaxWidth().height(260.dp), contentAlignment = Alignment.Center) {
+                                    if (pageFailed) Text("Não foi possível carregar a página ${index + 1}.", color = Muted)
+                                    else CircularProgressIndicator(color = Yellow)
+                                }
+                            }
                         }
                     }
                 } else {
