@@ -454,6 +454,20 @@ private fun ReaderApp(open: (Uri, (ReaderDocument) -> Unit) -> Unit, diagnostics
                     Text("CAPÍTULOS", color = Muted, fontSize = 11.sp, letterSpacing = 1.5.sp)
                 }
                 HorizontalDivider(color = Color(0xFF393831))
+                NavigationDrawerItem(
+                    label = { Text("Exportar log de diagnóstico", color = Yellow, fontSize = 14.sp) },
+                    selected = false,
+                    icon = { Icon(Icons.Default.FileDownload, null, tint = Yellow) },
+                    onClick = {
+                        scope.launch {
+                            drawerState.close()
+                            exportLogPicker.launch("reader-diagnostics.txt")
+                        }
+                    },
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    colors = NavigationDrawerItemDefaults.colors(unselectedContainerColor = Color.Transparent),
+                )
+                HorizontalDivider(color = Color(0xFF393831))
                 LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
                     itemsIndexed(chapters) { _, chapter ->
                         NavigationDrawerItem(
