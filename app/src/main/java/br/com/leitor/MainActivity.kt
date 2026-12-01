@@ -169,6 +169,16 @@ internal class ReadingProgressStore(context: Context) {
     fun save(key: String, progress: Float) {
         preferences.edit().putFloat(key, progress.coerceIn(0f, 1f)).apply()
     }
+
+    fun rememberBook(uri: Uri) {
+        preferences.edit().putString("last_opened_book", uri.toString()).apply()
+    }
+
+    fun lastBook(): Uri? = preferences.getString("last_opened_book", null)?.let(Uri::parse)
+
+    fun clearLastBook() {
+        preferences.edit().remove("last_opened_book").apply()
+    }
 }
 
 private class ReaderSettingsStore(context: Context) {
@@ -712,8 +722,8 @@ private fun ReaderApp(
             }
         }
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) open(uri) { document ->
+    fun displayDocument(uri: Uri, document: ReaderDocument) {
+        if (document.error == null) progressStore.rememberBook(uri) else progressStore.clearLastBook()
             val key = progressStore.keyFor(uri)
             val savedProgress = progressStore.load(key)
             currentProgressKey = key
@@ -730,6 +740,13 @@ private fun ReaderApp(
             showReturnButton = false
             returnScrollY = 0f
             speed = 0f
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) open(uri) { document -> displayDocument(uri, document) }
+    }
+    LaunchedEffect(Unit) {
+        progressStore.lastBook()?.let { uri ->
+            open(uri) { document -> displayDocument(uri, document) }
         }
     }
     DisposableEffect(pageSource) {
@@ -1088,7 +1105,7 @@ private fun ReaderApp(
                           valueRange = minSpeed..7f,
                           steps = speedSliderSteps(minSpeed, 7f),
                       )
-                      Text("Ajuste em incrementos de 0,1×. A rolagem pode ser desligada na barra inferior.", color = Muted, fontSize = 12.sp)
+                      Text("Ajuste em incrementos de 0,1×.", color = Muted, fontSize = 12.sp)
                   }
               },
               confirmButton = {
