@@ -33,6 +33,8 @@ import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
@@ -146,6 +148,17 @@ private class PdfPageSource(private val tempDirectory: File, pdfFile: File) : Re
 
 private class ImagePageSource(private val directory: File, private val pages: List<File>) : ReaderPageSource {
     override val pageCount: Int get() = pages.size
+    private val pageAspectRatios = FloatArray(pageCount)
+
+    @Synchronized
+    override fun aspectRatio(index: Int): Float {
+        if (pageAspectRatios[index] <= 0f) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(pages[index].absolutePath, bounds)
+            pageAspectRatios[index] = bounds.outWidth.toFloat() / bounds.outHeight.coerceAtLeast(1)
+        }
+        return pageAspectRatios[index]
+    }
 
     @Synchronized
     override fun renderPage(index: Int, targetWidthPx: Int): Bitmap {
@@ -758,7 +771,9 @@ private fun ReaderApp(
     var assetRoot by remember { mutableStateOf<File?>(null) }
     var chapters by remember { mutableStateOf<List<BookChapter>>(emptyList()) }
     var pageSource by remember { mutableStateOf<ReaderPageSource?>(null) }
-    var pageZoom by remember(pageSource) { mutableFloatStateOf(1f) }
+    val pageZooms = remember(pageSource) { mutableStateMapOf<Int, Float>() }
+    val pagePanOffsets = remember(pageSource) { mutableStateMapOf<Int, Offset>() }
+    val zoomApplied = pageZooms.values.any { it > 1.001f }
     var manualPageScrollActive by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(0f) }
     var minSpeed by remember { mutableFloatStateOf(settingsStore.minSpeed) }
@@ -949,7 +964,7 @@ private fun ReaderApp(
         Scaffold(containerColor = Ink, snackbarHost = { SnackbarHost(snackbarHostState) }, bottomBar = {
             Column(Modifier.fillMaxWidth().background(Color(0xFF22221D)).padding(horizontal = 22.dp, vertical = 14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = {
+                    IconButton(enabled = !zoomApplied, onClick = {
                         running = !running
                         if (running && speed == 0f) speed = minSpeed
                     }) {
@@ -965,7 +980,7 @@ private fun ReaderApp(
                     value = speedSliderValue,
                     onValueChange = {
                         speed = if (it <= 0f) 0f else minSpeed + (it.roundToInt() - 1).coerceIn(0, speedIntervals) / 10f
-                        running = speed > 0f
+                        running = speed > 0f && !zoomApplied
                     },
                     valueRange = 0f..(speedIntervals + 1).toFloat(),
                     steps = speedIntervals,
@@ -1052,9 +1067,6 @@ private fun ReaderApp(
                             var pageFailed by remember(source, index) { mutableStateOf(false) }
                             val pageAspectRatio = remember(source, index) { source.aspectRatio(index) }
                             val zoomablePage = source is PdfPageSource || source is ImagePageSource
-                            val transformState = rememberTransformableState { zoomChange, _, _ ->
-                                if (zoomablePage) pageZoom = (pageZoom * zoomChange).coerceIn(1f, 5f)
-                            }
                             val bitmap by produceState<Bitmap?>(null, source, index, targetPageWidthPx) {
                                 val result = runCatching {
                                     withContext(Dispatchers.IO) { source.renderPage(index, targetPageWidthPx) }
@@ -1064,16 +1076,54 @@ private fun ReaderApp(
                                 result.exceptionOrNull()?.let { diagnostics.log("PAGE_RENDER_ERROR index=$index ${it.message}") }
                             }
                             if (bitmap != null) {
-                                val zoomModifier = if (zoomablePage) {
-                                    Modifier.transformable(state = transformState, canPan = { false })
-                                        .graphicsLayer(scaleX = pageZoom, scaleY = pageZoom)
-                                } else Modifier
-                                Image(
-                                    bitmap!!.asImageBitmap(),
-                                    "Página ${index + 1}",
-                                    Modifier.fillMaxWidth().padding(vertical = 5.dp).then(zoomModifier),
-                                    contentScale = ContentScale.FillWidth,
-                                )
+                                if (zoomablePage && pageAspectRatio != null && pageAspectRatio > 0f) {
+                                    val ratio = pageAspectRatio
+                                    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                                        val pageWidth = maxWidth
+                                        val zoom = pageZooms[index] ?: 1f
+                                        val pan = pagePanOffsets[index] ?: Offset.Zero
+                                        val pageWidthPx = with(density) { pageWidth.toPx() }
+                                        val pageHeight = pageWidth / ratio
+                                        val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+                                            val nextZoom = ((pageZooms[index] ?: 1f) * zoomChange).coerceIn(1f, 5f)
+                                            if (nextZoom <= 1.001f) {
+                                                pageZooms.remove(index)
+                                                pagePanOffsets.remove(index)
+                                            } else {
+                                                pageZooms[index] = nextZoom
+                                                val maxX = pageWidthPx * (nextZoom - 1f) / 2f
+                                                val maxY = (pageWidthPx / ratio) * (nextZoom - 1f) / 2f
+                                                val oldPan = pagePanOffsets[index] ?: Offset.Zero
+                                                pagePanOffsets[index] = Offset(
+                                                    (oldPan.x + panChange.x).coerceIn(-maxX, maxX),
+                                                    (oldPan.y + panChange.y).coerceIn(-maxY, maxY),
+                                                )
+                                                running = false
+                                            }
+                                        }
+                                        Box(
+                                            Modifier.fillMaxWidth().height(pageHeight * zoom)
+                                                .clipToBounds()
+                                                .transformable(state = transformState, canPan = { zoom > 1f }),
+                                        ) {
+                                            Image(
+                                                bitmap!!.asImageBitmap(),
+                                                "Página ${index + 1}",
+                                                Modifier.width(pageWidth * zoom).aspectRatio(ratio)
+                                                    .align(Alignment.Center)
+                                                    .graphicsLayer { translationX = pan.x; translationY = pan.y },
+                                                contentScale = ContentScale.FillBounds,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Image(
+                                        bitmap!!.asImageBitmap(),
+                                        "Página ${index + 1}",
+                                        Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                                        contentScale = ContentScale.FillWidth,
+                                    )
+                                }
                             } else {
                                 val placeholder = if (pageAspectRatio != null && pageAspectRatio > 0f) {
                                     Modifier.fillMaxWidth().aspectRatio(pageAspectRatio).padding(vertical = 5.dp)

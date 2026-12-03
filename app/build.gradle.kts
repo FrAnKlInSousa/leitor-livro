@@ -4,6 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+import com.android.build.gradle.internal.api.BaseVariantOutputImpl
+
 android {
     namespace = "br.com.leitor"
     compileSdk = 35
@@ -12,8 +14,8 @@ android {
         applicationId = "br.com.leitor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.2.7"
+        versionCode = 10
+        versionName = "0.2.8"
     }
 
     compileOptions {
@@ -24,6 +26,13 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+}
+
+android.applicationVariants.all {
+    val currentVariant = this
+    outputs.all {
+        (this as BaseVariantOutputImpl).outputFileName = "Entrelinhas-${currentVariant.name}-v${currentVariant.versionName}.apk"
     }
 }
 
