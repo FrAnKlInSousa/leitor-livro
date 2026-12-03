@@ -1109,7 +1109,7 @@ private fun ReaderApp(
                                             Image(
                                                 bitmap!!.asImageBitmap(),
                                                 "Página ${index + 1}",
-                                                Modifier.width(pageWidth * zoom).aspectRatio(ratio)
+                                                Modifier.requiredSize(pageWidth * zoom, pageHeight * zoom)
                                                     .align(Alignment.Center)
                                                     .graphicsLayer { translationX = pan.x; translationY = pan.y },
                                                 contentScale = ContentScale.FillBounds,
