@@ -25,9 +25,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -42,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
@@ -733,7 +737,7 @@ private fun missingAsset() = WebResourceResponse(
     ByteArrayInputStream(ByteArray(0)),
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun ReaderApp(
     open: (Uri, (ReaderDocument) -> Unit) -> Unit,
@@ -754,6 +758,7 @@ private fun ReaderApp(
     var assetRoot by remember { mutableStateOf<File?>(null) }
     var chapters by remember { mutableStateOf<List<BookChapter>>(emptyList()) }
     var pageSource by remember { mutableStateOf<ReaderPageSource?>(null) }
+    var pageZoom by remember(pageSource) { mutableFloatStateOf(1f) }
     var manualPageScrollActive by remember { mutableStateOf(false) }
     var speed by remember { mutableFloatStateOf(0f) }
     var minSpeed by remember { mutableFloatStateOf(settingsStore.minSpeed) }
@@ -1046,6 +1051,10 @@ private fun ReaderApp(
                         items(count = source.pageCount, key = { it }) { index ->
                             var pageFailed by remember(source, index) { mutableStateOf(false) }
                             val pageAspectRatio = remember(source, index) { source.aspectRatio(index) }
+                            val zoomablePage = source is PdfPageSource || source is ImagePageSource
+                            val transformState = rememberTransformableState { zoomChange, _, _ ->
+                                if (zoomablePage) pageZoom = (pageZoom * zoomChange).coerceIn(1f, 5f)
+                            }
                             val bitmap by produceState<Bitmap?>(null, source, index, targetPageWidthPx) {
                                 val result = runCatching {
                                     withContext(Dispatchers.IO) { source.renderPage(index, targetPageWidthPx) }
@@ -1055,7 +1064,16 @@ private fun ReaderApp(
                                 result.exceptionOrNull()?.let { diagnostics.log("PAGE_RENDER_ERROR index=$index ${it.message}") }
                             }
                             if (bitmap != null) {
-                                Image(bitmap!!.asImageBitmap(), "Página ${index + 1}", Modifier.fillMaxWidth().padding(vertical = 5.dp), contentScale = ContentScale.FillWidth)
+                                val zoomModifier = if (zoomablePage) {
+                                    Modifier.transformable(state = transformState, canPan = { false })
+                                        .graphicsLayer(scaleX = pageZoom, scaleY = pageZoom)
+                                } else Modifier
+                                Image(
+                                    bitmap!!.asImageBitmap(),
+                                    "Página ${index + 1}",
+                                    Modifier.fillMaxWidth().padding(vertical = 5.dp).then(zoomModifier),
+                                    contentScale = ContentScale.FillWidth,
+                                )
                             } else {
                                 val placeholder = if (pageAspectRatio != null && pageAspectRatio > 0f) {
                                     Modifier.fillMaxWidth().aspectRatio(pageAspectRatio).padding(vertical = 5.dp)
