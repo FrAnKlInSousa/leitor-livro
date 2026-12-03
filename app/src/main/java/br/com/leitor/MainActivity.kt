@@ -29,12 +29,13 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
@@ -1084,27 +1085,51 @@ private fun ReaderApp(
                                         val pan = pagePanOffsets[index] ?: Offset.Zero
                                         val pageWidthPx = with(density) { pageWidth.toPx() }
                                         val pageHeight = pageWidth / ratio
-                                        val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-                                            val nextZoom = ((pageZooms[index] ?: 1f) * zoomChange).coerceIn(1f, 5f)
-                                            if (nextZoom <= 1.001f) {
-                                                pageZooms.remove(index)
-                                                pagePanOffsets.remove(index)
-                                            } else {
-                                                pageZooms[index] = nextZoom
-                                                val maxX = pageWidthPx * (nextZoom - 1f) / 2f
-                                                val maxY = (pageWidthPx / ratio) * (nextZoom - 1f) / 2f
-                                                val oldPan = pagePanOffsets[index] ?: Offset.Zero
-                                                pagePanOffsets[index] = Offset(
-                                                    (oldPan.x + panChange.x).coerceIn(-maxX, maxX),
-                                                    (oldPan.y + panChange.y).coerceIn(-maxY, maxY),
-                                                )
-                                                running = false
-                                            }
-                                        }
                                         Box(
                                             Modifier.fillMaxWidth().height(pageHeight * zoom)
                                                 .clipToBounds()
-                                                .transformable(state = transformState, canPan = { zoom > 1f }),
+                                                .pointerInput(index, pageWidthPx, ratio) {
+                                                    awaitEachGesture {
+                                                        awaitFirstDown(requireUnconsumed = false)
+                                                        do {
+                                                            val event = awaitPointerEvent()
+                                                            val points = event.changes.filter { it.pressed }
+                                                            val currentZoom = pageZooms[index] ?: 1f
+                                                            if (points.size >= 2 || (points.size == 1 && currentZoom > 1f)) {
+                                                                val currentCentroid = points.fold(Offset.Zero) { total, change -> total + change.position } / points.size.toFloat()
+                                                                val previousCentroid = points.fold(Offset.Zero) { total, change -> total + change.previousPosition } / points.size.toFloat()
+                                                                val centroidDelta = currentCentroid - previousCentroid
+                                                                val currentSpan = points.map { (it.position - currentCentroid).getDistance() }.average().toFloat()
+                                                                val previousSpan = points.map { (it.previousPosition - previousCentroid).getDistance() }.average().toFloat()
+                                                                val zoomChange = if (points.size >= 2 && previousSpan > 0f) currentSpan / previousSpan else 1f
+                                                                val nextZoom = (currentZoom * zoomChange).coerceIn(1f, 5f)
+                                                                if (nextZoom <= 1.001f) {
+                                                                    pageZooms.remove(index)
+                                                                    pagePanOffsets.remove(index)
+                                                                } else {
+                                                                    val oldPan = pagePanOffsets[index] ?: Offset.Zero
+                                                                    // Horizontal content is centered in the viewport; vertical content starts at its top edge.
+                                                                    // Using the pinch centroid keeps the exact point under the fingers in place as it scales.
+                                                                    val focalPoint = Offset(currentCentroid.x - pageWidthPx / 2f, currentCentroid.y)
+                                                                    val scaleChange = nextZoom / currentZoom
+                                                                    val newPan = Offset(
+                                                                        focalPoint.x * (1f - scaleChange) + oldPan.x * scaleChange + centroidDelta.x * scaleChange,
+                                                                        focalPoint.y * (1f - scaleChange) + oldPan.y * scaleChange + centroidDelta.y * scaleChange,
+                                                                    )
+                                                                    val maxX = pageWidthPx * (nextZoom - 1f) / 2f
+                                                                    val maxY = (pageWidthPx / ratio) * (nextZoom - 1f)
+                                                                    pageZooms[index] = nextZoom
+                                                                    pagePanOffsets[index] = Offset(
+                                                                        newPan.x.coerceIn(-maxX, maxX),
+                                                                        newPan.y.coerceIn(-maxY, maxY),
+                                                                    )
+                                                                    running = false
+                                                                }
+                                                                points.forEach { it.consume() }
+                                                            }
+                                                        } while (event.changes.any { it.pressed })
+                                                    }
+                                                },
                                         ) {
                                             Image(
                                                 bitmap!!.asImageBitmap(),
